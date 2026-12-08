@@ -47,6 +47,7 @@
         <select 
           id="calcType" 
           name="type" 
+          required
           class="block w-full rounded-md border-gray-300 shadow-sm 
                  focus:border-blue-500 focus:ring-blue-500 py-2"
         >
@@ -266,7 +267,8 @@ document.addEventListener('DOMContentLoaded', function() {
 
       calculations.forEach(calc => {
         const row = document.createElement('tr');
-        row.classList.add('hover:bg-gray-50', 'transition-colors');
+        row.classList.add('hover:bg-gray-50', 'transition-colors', 'calc-row');
+        row.dataset.calcId = calc.id;
         
         // Format the date nicely
         const calcDate = new Date(calc.created_at);
@@ -281,7 +283,7 @@ document.addEventListener('DOMContentLoaded', function() {
           <td class="px-6 py-4 text-gray-800 whitespace-nowrap">
             ${calc.inputs.join(', ')}
           </td>
-          <td class="px-6 py-4 text-gray-800 whitespace-nowrap font-semibold">
+          <td class="px-6 py-4 text-gray-800 whitespace-nowrap font-semibold calc-result">
             ${calc.result}
           </td>
           <td class="px-6 py-4 text-gray-800 whitespace-nowrap">
@@ -405,13 +407,13 @@ document.addEventListener('DOMContentLoaded', function() {
     const submitButton = form.querySelector('button[type="submit"]');
     const originalButtonContent = submitButton.innerHTML;
     
-    const inputsVal = document.getElementById('calcInputs').value;
-    const inputs = inputsVal.split(',')
-      .map(num => parseFloat(num.trim()))
-      .filter(num => !isNaN(num));
+    const calcType = document.getElementById('calcType').value;
+    const { values: inputs, error: validationError } = CalcValidation.validateCalculation(
+      calcType, document.getElementById('calcInputs').value
+    );
 
-    if (inputs.length < 2) {
-      showError('Please enter at least two valid numbers, separated by commas');
+    if (validationError) {
+      showError(validationError);
       
       // Highlight the input field with an error state
       const inputField = document.getElementById('calcInputs');
@@ -425,10 +427,7 @@ document.addEventListener('DOMContentLoaded', function() {
       return;
     }
 
-    const newCalc = {
-      type: document.getElementById('calcType').value,
-      inputs
-    };
+    const newCalc = { type: calcType, inputs };
 
     // Show loading state in the button
     submitButton.disabled = true;
@@ -451,8 +450,8 @@ document.addEventListener('DOMContentLoaded', function() {
           return;
         }
         
-        const errorData = await response.json();
-        throw new Error(errorData.detail || 'Failed to create calculation');
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(CalcValidation.apiErrorMessage(errorData, 'Failed to create calculation'));
       }
       
       // Get the created calculation data
