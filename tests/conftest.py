@@ -1,5 +1,8 @@
+import os
+import signal
 import socket
 import subprocess
+import tempfile
 import time
 import logging
 from typing import Generator, Dict, List
@@ -185,10 +188,13 @@ def fastapi_server():
 
     logger.info(f"Starting FastAPI server on port {base_port}...")
 
+    # Send server output to a file, not a pipe: nobody reads a pipe while tests run,
+    # so the access log would fill its buffer and block the server.
+    log_file = tempfile.TemporaryFile(mode="w+")
     process = subprocess.Popen(
         ['uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', str(base_port)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
         text=True,
         cwd='.'  # ensure the working directory is set correctly
     )
@@ -196,22 +202,56 @@ def fastapi_server():
     # IMPORTANT: Use the /health endpoint for the check!
     health_url = f"{server_url}health"
     if not wait_for_server(health_url, timeout=30):
-        stderr = process.stderr.read()
-        logger.error(f"Server failed to start. Uvicorn error: {stderr}")
         process.terminate()
+        log_file.seek(0)
+        logger.error(f"Server failed to start. Uvicorn output: {log_file.read()}")
+        log_file.close()
         raise ServerStartupError(f"Failed to start test server on {health_url}")
 
     logger.info(f"Test server running on {server_url}.")
-    yield server_url
-
-    logger.info("Stopping test server...")
-    process.terminate()
+    _running_servers.append(process)
     try:
-        process.wait(timeout=5)
+        yield server_url
+    finally:
+        _stop_server(process)
+        log_file.close()
+
+
+# Servers started by `fastapi_server`, so they can be stopped before coverage is reported.
+_running_servers: List[subprocess.Popen] = []
+
+
+def _stop_server(process: subprocess.Popen) -> None:
+    """Stop the uvicorn subprocess gracefully (safe to call more than once)."""
+    if process.poll() is not None:
+        return
+    logger.info("Stopping test server...")
+    # SIGINT, not SIGTERM: uvicorn shuts down and then re-raises the signal it got.
+    # A re-raised SIGTERM kills the process before Python's exit handlers run, so the
+    # coverage data for app/main.py would never be written; SIGINT exits normally.
+    process.send_signal(signal.SIGINT)
+    try:
+        process.wait(timeout=10)
         logger.info("Test server stopped.")
     except subprocess.TimeoutExpired:
         process.kill()
         logger.warning("Test server forcefully stopped.")
+
+
+@pytest.hookimpl(hookwrapper=True, trylast=True)
+def pytest_runtestloop(session):
+    """
+    Stop the test server as soon as the tests finish.
+
+    The app code in app/main.py runs in the uvicorn subprocess, and its coverage
+    data is only written when that process exits. pytest-cov combines and reports
+    coverage right after the test loop, before session fixtures are torn down, so
+    the server must be stopped here (trylast = inside pytest-cov's wrapper) or
+    its coverage would be missing from the report.
+    """
+    yield
+    for process in _running_servers:
+        _stop_server(process)
 
 # ======================================================================================
 # Playwright Fixtures for UI Testing
@@ -220,8 +260,12 @@ def fastapi_server():
 def browser_context():
     """Provide a Playwright browser context for UI tests (session-scoped)."""
     with sync_playwright() as playwright:
+        # Optional: use a specific Chromium binary instead of Playwright's bundled
+        # one (handy when the bundled build misbehaves locally, e.g. under WSL).
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE") or None
         browser = playwright.chromium.launch(
             headless=True,
+            executable_path=executable,
             args=['--no-sandbox', '--disable-dev-shm-usage']
         )
         logger.info("Playwright browser launched.")
