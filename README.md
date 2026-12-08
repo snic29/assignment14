@@ -81,13 +81,36 @@ The app connects to `postgresql://postgres:postgres@localhost:5432/fastapi_db` b
 
 The front-end is served by the same FastAPI app, so there is nothing separate to build or start. Once the app is running by any of the methods above:
 
+### Register and log in
+
 1. Open **http://localhost:8000/register** and fill in username, email, first and last name, password and confirm password.
-   - Nothing is sent until the form is valid. The browser itself flags a missing field, an invalid email or a password under 8 characters with a message on the field. The page's own checks (other password rules, matching passwords) show a red error message above the form.
+   - Nothing is sent until the form is valid. The browser flags an empty field, a malformed email or a password under 8 characters on the field itself. The page's own checks show a red message above the form: username under 3 characters, a password without an uppercase letter, a lowercase letter or a number, and passwords that don't match.
+   - The password also needs a special character (`!@#$%^&*` and similar). The server enforces this and rejects the request (`422`) if it is missing.
+   - An email or username that is already registered makes the server return `400`, and its message is shown.
    - On success a green "Registration successful!" message appears and you are taken to the login page.
 2. On **http://localhost:8000/login**, enter your username (or email) and password, then click **Sign in**.
-   - A wrong password makes the server return `401`, and the page shows "Invalid email or password".
+   - A wrong password makes the server return `401`, and the page shows "Invalid username or password".
    - On success a green "Login successful!" message appears, the JWT is saved, and you are taken to `/dashboard`.
-3. To see the stored token, open the browser DevTools and go to **Application → Local Storage → http://localhost:8000**. Look for the `access_token` and `refresh_token` keys. **Logout** on the dashboard clears them.
+3. To see the stored token, open the browser DevTools and go to **Application → Local Storage → http://localhost:8000**. Look for the `access_token` and `refresh_token` keys. **Logout** clears them.
+
+### Work with calculations (BREAD)
+
+| Action | Where | How |
+|---|---|---|
+| **Browse** | `/dashboard` | The *Calculation History* table lists your calculations, newest first. |
+| **Read** | `/dashboard/view/{id}` | Click **View** on a row to see the result, inputs, timestamps and id. |
+| **Edit** | `/dashboard/edit/{id}` | Click **Edit**, change the numbers (a live preview shows the new result), click **Save Changes**. The operation type is fixed on this page; the API can change it with `PUT`/`PATCH`. |
+| **Add** | `/dashboard` | Pick an operation, type numbers separated by commas (e.g. `10, 2.5, -3`), click **Calculate**. |
+| **Delete** | dashboard or view page | Click **Delete** and confirm. |
+
+The add and edit forms check the input before anything is sent (`static/js/script.js`):
+
+- every value must be a number (`5`, `-1.5`, `2e3`); text such as `abc` or `6abc` is rejected
+- at least two numbers, and no empty value between commas (`5,,6`)
+- the operation must be addition, subtraction, multiplication or division
+- division may not have a zero after the first number
+
+The server checks the same rules again, and any error it returns (`400`/`422`) is shown on the page. Pages that need a login send you to `/login` if there is no token or the token is rejected. Opening another user's calculation, or an id that doesn't exist, shows "Calculation Not Found".
 
 ## Running tests locally
 
@@ -115,50 +138,53 @@ pip install -r requirements.txt
 playwright install chromium     # browser for the Playwright UI tests
 ```
 
-### 3. Run the tests
+Run the tests from this virtual environment, not inside the Compose `web` container: the Docker image has the `playwright` package but no browser, so every Playwright test there fails with "Executable doesn't exist".
+
+### 3. Point the tests at the test database
+
+The tests use `DATABASE_URL`, the same setting as the app. They create the tables at the start and **drop them at the end**, so never run them against `fastapi_db`, which is also the default when `DATABASE_URL` is unset. Set it to the test database first:
+
+```bash
+export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/fastapi_test_db
+```
+
+The server the e2e tests start inherits this variable, so the API and the tests use the same database. CI sets `DATABASE_URL` to its own PostgreSQL service the same way.
+
+### 4. Run the tests
 
 ```bash
 pytest                              # everything, with a coverage report
 pytest tests/unit                   # unit tests only
-pytest tests/integration            # model, schema and in-process API tests
+pytest tests/integration            # model, schema and auth tests
 pytest tests/e2e                    # starts a real uvicorn server; API over HTTP + Playwright UI tests
-pytest tests/e2e/test_auth_ui.py    # just the Playwright register/login UI tests
+pytest tests/e2e/test_calculations_ui.py --no-cov    # just the calculation (BREAD) UI tests
+pytest tests/e2e/test_auth_ui.py --no-cov            # just the register/login UI tests
+pytest tests/e2e/test_calculations_ui.py --no-cov -k edit   # tests whose name contains "edit"
 ```
 
-Every run needs the database, including `tests/unit`, because `tests/conftest.py` sets up the test tables before any test runs. Run with the virtual environment activated. The e2e tests start `uvicorn` as a subprocess and need it on your `PATH`.
+Every run needs the database, including `tests/unit`, because `tests/conftest.py` sets up the test tables before any test runs. The e2e tests start `uvicorn` as a subprocess on a free port, so you don't need to start the app yourself, but `uvicorn` must be on your `PATH` (it is, with the virtual environment active).
 
 Project-specific options: `--preserve-db` keeps the test tables after the run so you can inspect them in pgAdmin, and `--run-slow` also runs tests marked `@pytest.mark.slow`.
 
-Coverage is printed in the terminal, and an HTML report is written to `htmlcov/index.html`.
-
-### Which database the tests use
-
-The tests always run against `fastapi_test_db`, never the app's `fastapi_db`. The suite creates the tables at the start and drops them at the end, so pointing it at the app database would delete your data. To use a different test database, set `TEST_DATABASE_URL`:
-
-```bash
-TEST_DATABASE_URL=postgresql://user:password@localhost:5432/mytestdb pytest
-```
+Coverage is printed in the terminal, and an HTML report is written to `htmlcov/index.html`. Add `--no-cov` to skip it when running a few tests.
 
 ### Test layout
 
-| Folder | What it covers |
+| Path | What it covers |
 |---|---|
 | `tests/unit` | Pure calculation operations |
-| `tests/integration` | Models, schemas, auth helpers, and the API in-process via FastAPI's `TestClient`, checking results directly in the database |
-| `tests/e2e` | The app running in a real uvicorn server. `test_fastapi_calculator.py` calls the API over HTTP; `test_auth_ui.py` drives the register and login pages in a browser with Playwright (see below). |
+| `tests/integration` | Models, schemas, the database module and auth helpers, called directly (no server) |
+| `tests/e2e/test_fastapi_calculator.py` | The API over HTTP: register/login, every BREAD endpoint, and the error cases: no or invalid token (`401`), invalid input (`422`), division by zero on update (`400`), malformed ids (`400`), and missing or other users' calculations (`404`) |
+| `tests/e2e/test_calculations_ui.py` | Playwright, BREAD pages: add, browse, view, edit (including the live preview) and delete in the browser, plus invalid input, pages without a valid login, other users' calculations, and server errors shown on the page |
+| `tests/e2e/test_auth_ui.py` | Playwright, register and login pages: valid registration and login (JWT stored), short password, invalid email, mismatched passwords, duplicate email (`400`) and wrong password (`401`) |
 
 ### Running the Playwright tests
 
-The Playwright tests in `tests/e2e/test_auth_ui.py` open the register and login pages in headless Chromium. They fill in the form fields, submit, and check what the page shows and which HTTP status the server returned. They cover valid registration and login (JWT stored), plus a short password, invalid email, mismatched passwords, duplicate email (`400`) and wrong password (`401`).
-
-With the setup above done (database running, `playwright install chromium`), you don't need to start the app yourself: the `fastapi_server` fixture starts uvicorn on a free port against the test database.
-
-```bash
-pytest tests/e2e/test_auth_ui.py --no-cov -v                    # all UI tests
-pytest tests/e2e/test_auth_ui.py --no-cov -v -k wrong_password  # a single test
-```
+The Playwright tests run headless Chromium against the uvicorn server that the `fastapi_server` fixture starts. They fill in forms, click buttons and check both what the page shows and what the server stored or returned.
 
 On a fresh Linux machine, use `playwright install --with-deps chromium` to also install the system libraries Chromium needs. To use a specific Chromium binary instead of Playwright's bundled one, set `PLAYWRIGHT_CHROMIUM_EXECUTABLE=/path/to/chrome`. This helps if the bundled browser hangs, which can happen under WSL.
+
+The pages load Tailwind CSS from a CDN (`unpkg.com`), and a page only counts as loaded once that script arrives. The Playwright tests therefore need internet access, and a slow connection makes them slow or makes `page.goto` time out.
 
 ## CI/CD
 
