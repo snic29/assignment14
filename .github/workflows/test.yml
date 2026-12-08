@@ -23,18 +23,24 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-    env:
-      # tests/conftest.py points the app at TEST_DATABASE_URL before importing it.
-      TEST_DATABASE_URL: postgresql://user:password@localhost:5432/mytestdb
+
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
 
+      - uses: actions/cache@v3
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+      
       - name: Install dependencies
+        env:
+          DATABASE_URL: postgresql://user:password@localhost:5432/mytestdb
         run: |
           python -m venv venv
           source venv/bin/activate
@@ -42,28 +48,21 @@ jobs:
           pip install -r requirements.txt
           # Chromium plus the OS libraries it needs, for the Playwright UI tests.
           playwright install --with-deps chromium
-
-      - name: Unit tests
+      
+      - name: Run tests
+        env:
+          DATABASE_URL: postgresql://user:password@localhost:5432/mytestdb
         run: |
           source venv/bin/activate
+          
+          # 1) Unit tests
           pytest tests/unit/ --no-cov --junitxml=test-results/unit.xml
-
-      - name: Integration tests
-        run: |
-          source venv/bin/activate
-          pytest tests/integration/ --no-cov --junitxml=test-results/integration.xml
-
-      - name: E2E tests (API over HTTP + Playwright UI)
-        run: |
-          source venv/bin/activate
-          pytest tests/e2e/ --no-cov --junitxml=test-results/e2e.xml
-
-      - name: Upload test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-results
-          path: test-results/
+          
+          # 2) Integration tests
+          pytest tests/integration/
+          
+          # 3) E2E or other tests
+          pytest tests/e2e/
 
   security:
     needs: test
