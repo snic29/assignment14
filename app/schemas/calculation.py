@@ -174,18 +174,30 @@ class CalculationUpdate(BaseModel):
     """
     Schema for updating an existing Calculation.
     
-    This schema is more restrictive than the create schema, as it only allows
-    updating the inputs. The calculation type cannot be changed once created.
-    
-    Note that all fields are optional (so clients can send partial updates),
-    but if inputs are provided, they must pass validation.
+    Used by PATCH: every field is optional, and fields left out keep their
+    current values. If type or inputs are provided, they must pass validation.
+    Division-by-zero is checked when the result is recomputed, because it
+    depends on both the new and the stored values.
     """
+    type: Optional[CalculationType] = Field(
+        None,
+        description="New calculation type (addition, subtraction, multiplication, division)",
+        example="multiplication"
+    )
     inputs: Optional[List[float]] = Field(
         None,  # None means this field is optional
         description="Updated list of numeric inputs for the calculation",
         example=[42, 7],
         min_items=2  # If provided, at least 2 items are required
     )
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def validate_type(cls, v):
+        """Same rule as on create (case-insensitive), but None means "unchanged"."""
+        if v is None:
+            return v
+        return CalculationBase.validate_type(v)
 
     @model_validator(mode='after')
     def validate_inputs(self) -> "CalculationUpdate":
@@ -271,3 +283,6 @@ class CalculationResponse(CalculationBase):
             }
         }
     )
+
+# Alias so the "read" schema can be referred to by its BREAD name.
+CalculationRead = CalculationResponse

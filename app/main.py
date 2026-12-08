@@ -18,7 +18,7 @@ The application follows a RESTful API design with proper separation of concerns:
 from contextlib import asynccontextmanager  # Used for startup/shutdown events
 from datetime import datetime, timezone, timedelta
 from uuid import UUID  # For type validation of UUIDs in path parameters
-from typing import List
+from typing import List, Optional
 
 # FastAPI imports
 from fastapi import Body, FastAPI, Depends, HTTPException, status, Request, Form
@@ -35,7 +35,7 @@ import uvicorn  # ASGI server for running FastAPI apps
 from app.auth.dependencies import get_current_active_user  # Authentication dependency
 from app.models.calculation import Calculation  # Database model for calculations
 from app.models.user import User  # Database model for users
-from app.schemas.calculation import CalculationBase, CalculationResponse, CalculationUpdate  # API request/response schemas
+from app.schemas.calculation import CalculationBase, CalculationRead, CalculationResponse, CalculationUpdate  # API request/response schemas
 from app.schemas.token import TokenResponse  # API token schema
 from app.schemas.user import UserCreate, UserResponse, UserLogin  # User schemas
 from app.database import Base, get_db, engine  # Database connection
@@ -283,7 +283,7 @@ def read_current_user(
 # Create (Add) Calculation
 @app.post(
     "/calculations",
-    response_model=CalculationResponse,
+    response_model=CalculationRead,
     status_code=status.HTTP_201_CREATED,
     tags=["calculations"],
 )
@@ -318,59 +318,54 @@ def create_calculation(
 
 
 # Browse / List Calculations
-@app.get("/calculations", response_model=List[CalculationResponse], tags=["calculations"])
+@app.get("/calculations", response_model=List[CalculationRead], tags=["calculations"])
 def list_calculations(
     current_user = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
-    """
-    List all calculations belonging to the current authenticated user.
-    """
-    calculations = db.query(Calculation).filter(Calculation.user_id == current_user.id).all()
-    return calculations
+    """List the current user's calculations, newest first."""
+    return (
+        db.query(Calculation)
+        .filter(Calculation.user_id == current_user.id)
+        .order_by(Calculation.created_at.desc())
+        .all()
+    )
 
 
 # Read / Retrieve a Specific Calculation by ID
-@app.get("/calculations/{calc_id}", response_model=CalculationResponse, tags=["calculations"])
+@app.get("/calculations/{calc_id}", response_model=CalculationRead, tags=["calculations"])
 def get_calculation(
     calc_id: str,
     current_user = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Retrieve a single calculation by its UUID, if it belongs to the current user.
-    """
     try:
         calc_uuid = UUID(calc_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid calculation id format.")
-
     calculation = db.query(Calculation).filter(
         Calculation.id == calc_uuid,
         Calculation.user_id == current_user.id
     ).first()
     if not calculation:
         raise HTTPException(status_code=404, detail="Calculation not found.")
-
     return calculation
 
 
 # Edit / Update a Calculation
-@app.put("/calculations/{calc_id}", response_model=CalculationResponse, tags=["calculations"])
-def update_calculation(
+#   PUT   replaces the calculation: `type` and `inputs` are both required.
+#   PATCH changes only the fields sent; the rest keep their current values.
+def _update_calculation(
     calc_id: str,
-    calculation_update: CalculationUpdate,
-    current_user = Depends(get_current_active_user),
-    db: Session = Depends(get_db)
-):
-    """
-    Update the inputs (and thus the result) of a specific calculation.
-    """
+    new_type: Optional[str],
+    new_inputs: Optional[List[float]],
+    current_user,
+    db: Session,
+) -> Calculation:
     try:
         calc_uuid = UUID(calc_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid calculation id format.")
-
     calculation = db.query(Calculation).filter(
         Calculation.id == calc_uuid,
         Calculation.user_id == current_user.id
@@ -438,21 +433,16 @@ def delete_calculation(
     current_user = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Delete a calculation by its UUID, if it belongs to the current user.
-    """
     try:
         calc_uuid = UUID(calc_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid calculation id format.")
-
     calculation = db.query(Calculation).filter(
         Calculation.id == calc_uuid,
         Calculation.user_id == current_user.id
     ).first()
     if not calculation:
         raise HTTPException(status_code=404, detail="Calculation not found.")
-
     db.delete(calculation)
     db.commit()
     return None

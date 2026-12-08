@@ -97,3 +97,32 @@ def test_calculation_response_valid():
     assert calc_response.type == "subtraction"
     assert calc_response.inputs == [20, 5]
     assert calc_response.result == 15.5
+
+
+def test_calculation_update_type_only():
+    """PATCH may change just the type; it is normalised to lowercase."""
+    calc_update = CalculationUpdate(type="Multiplication")
+    assert calc_update.type == "multiplication"
+    assert calc_update.inputs is None
+
+
+def test_calculation_update_type_defaults_to_none():
+    assert CalculationUpdate(inputs=[1, 2]).type is None
+
+
+@pytest.mark.parametrize("bad_type", ["modulus", 5, ""])
+def test_calculation_update_invalid_type(bad_type):
+    with pytest.raises(ValidationError, match="Type must be one of"):
+        CalculationUpdate(type=bad_type)
+
+
+def test_calculation_update_too_few_inputs():
+    with pytest.raises(ValidationError, match="at least 2 items"):
+        CalculationUpdate(inputs=[1])
+
+
+def test_calculation_read_is_response_schema():
+    from app.schemas.calculation import CalculationRead
+    from app.schemas import CalculationRead as ExportedRead
+    assert CalculationRead is CalculationResponse
+    assert ExportedRead is CalculationResponse
