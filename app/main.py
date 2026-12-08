@@ -174,11 +174,32 @@ def read_health():
 # ------------------------------------------------------------------------------
 # User Registration Endpoint
 # ------------------------------------------------------------------------------
+# The /users/* routes are the public API. The older /auth/* paths are kept as
+# hidden aliases so existing clients keep working.
+
+def _authenticate_or_401(db: Session, username_or_email: str, password: str) -> dict:
+    """Verify credentials against the stored bcrypt hash, or raise 401."""
+    auth_result = User.authenticate(db, username_or_email, password)
+    if auth_result is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    db.commit()  # persist the last_login update
+    return auth_result
+
+@app.post(
+    "/users/register",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["users"],
+)
 @app.post(
     "/auth/register", 
     response_model=UserResponse, 
     status_code=status.HTTP_201_CREATED,
-    tags=["auth"]
+    include_in_schema=False,
 )
 def register(user_create: UserCreate, db: Session = Depends(get_db)):
     """
@@ -198,21 +219,16 @@ def register(user_create: UserCreate, db: Session = Depends(get_db)):
 # ------------------------------------------------------------------------------
 # User Login Endpoints
 # ------------------------------------------------------------------------------
-@app.post("/auth/login", response_model=TokenResponse, tags=["auth"])
+@app.post("/users/login", response_model=TokenResponse, tags=["users"])
+@app.post("/auth/login", response_model=TokenResponse, include_in_schema=False)
 def login_json(user_login: UserLogin, db: Session = Depends(get_db)):
     """
     Login with JSON payload (username & password).
     Returns an access token, refresh token, and user info.
     """
-    auth_result = User.authenticate(db, user_login.username, user_login.password)
-    if auth_result is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid username or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
+    auth_result = _authenticate_or_401(db, user_login.username, user_login.password)
     user = auth_result["user"]
+
     db.commit()  # commit the last_login update
 
     # Ensure expires_at is timezone-aware
@@ -236,25 +252,30 @@ def login_json(user_login: UserLogin, db: Session = Depends(get_db)):
         is_verified=user.is_verified
     )
 
-@app.post("/auth/token", tags=["auth"])
+@app.post("/users/token", tags=["users"])
+@app.post("/auth/token", include_in_schema=False)
 def login_form(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     """
     Login with form data (Swagger/UI).
     Returns an access token.
     """
-    auth_result = User.authenticate(db, form_data.username, form_data.password)
-    if auth_result is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid username or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    auth_result = _authenticate_or_401(db, form_data.username, form_data.password)
 
     return {
         "access_token": auth_result["access_token"],
         "token_type": "bearer"
     }
 
+@app.get("/users/me", response_model=UserResponse, tags=["users"])
+def read_current_user(
+    current_user=Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """Return the profile of the user who owns the bearer token (requires login)."""
+    user = db.query(User).filter(User.id == current_user.id).first()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return user
 
 # ------------------------------------------------------------------------------
 # Calculations Endpoints (BREAD)
@@ -357,15 +378,58 @@ def update_calculation(
     if not calculation:
         raise HTTPException(status_code=404, detail="Calculation not found.")
 
-    if calculation_update.inputs is not None:
-        calculation.inputs = calculation_update.inputs
-        calculation.result = calculation.get_result()
+    new_type = new_type or calculation.type
+    new_inputs = new_inputs if new_inputs is not None else calculation.inputs
 
-    calculation.updated_at = datetime.utcnow()
+    # Recompute with the subclass for the (possibly new) type, without touching
+    # the stored row until we know the result is valid (e.g. no division by zero).
+    try:
+        result = Calculation.create(new_type, calculation.user_id, new_inputs).get_result()
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+    # Write with a direct UPDATE rather than mutating the loaded object: `type` is
+    # the polymorphic discriminator, so changing it on an Addition instance (say)
+    # would leave an object of the wrong subclass in the session.
+    db.query(Calculation).filter(Calculation.id == calc_uuid).update(
+        {
+            Calculation.type: new_type,
+            Calculation.inputs: new_inputs,
+            Calculation.result: result,
+            Calculation.updated_at: datetime.utcnow(),
+        },
+        synchronize_session=False,
+    )
     db.commit()
-    db.refresh(calculation)
-    return calculation
+    db.expunge(calculation)
+    return db.query(Calculation).filter(Calculation.id == calc_uuid).one()
 
+
+@app.put("/calculations/{calc_id}", response_model=CalculationRead, tags=["calculations"])
+def replace_calculation(
+    calc_id: str,
+    calculation_data: CalculationBase,
+    current_user = Depends(get_current_active_user),
+    db: Session = Depends(get_db)
+):
+    """Replace a calculation's type and inputs (both required) and recompute its result."""
+    return _update_calculation(
+        calc_id, calculation_data.type.value, calculation_data.inputs, current_user, db
+    )
+
+@app.patch("/calculations/{calc_id}", response_model=CalculationRead, tags=["calculations"])
+def update_calculation(
+    calc_id: str,
+    calculation_update: CalculationUpdate,
+    current_user = Depends(get_current_active_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Change a calculation's type and/or inputs and recompute its result.
+    Fields left out of the body keep their current values.
+    """
+    new_type = calculation_update.type.value if calculation_update.type else None
+    return _update_calculation(calc_id, new_type, calculation_update.inputs, current_user, db)
 
 # Delete a Calculation
 @app.delete("/calculations/{calc_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["calculations"])
